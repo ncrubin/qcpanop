@@ -1,0 +1,50 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pw_pbc:
+    name: pw_pbc (python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12"]
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: latest
+          channels: conda-forge
+          conda-remove-defaults: true
+          python-version: ${{ matrix.python-version }}
+          activate-environment: qcpanop
+
+      # pylibxc is not on PyPI; take it (and its libxc) from conda-forge
+      - name: Install dependencies
+        run: |
+          conda install -y pylibxc pyscf numpy scipy pytest
+          pip install -e . --no-deps
+
+      - name: Show versions
+        run: |
+          python -c "import numpy, scipy, pyscf, pylibxc; print('numpy', numpy.__version__, 'scipy', scipy.__version__, 'pyscf', pyscf.__version__, 'pylibxc', pylibxc.__file__)"
+
+      - name: Run pw_pbc tests
+        env:
+          OMP_NUM_THREADS: "2"
+        run: |
+          pytest -v qcpanop/pw_pbc
