@@ -5,10 +5,21 @@ GTH pseudopotentials
 """
 
 import scipy
+import scipy.linalg
+import scipy.special
 import numpy as np
 
 from pyscf.pbc import gto as pbcgto
-import pyscf.pbc.tools.pyscf_ase as pyscf_ase
+
+def _sph_harm(l, m, theta, phi):
+    """
+    complex spherical harmonic Y_lm(theta, phi), with theta the polar angle and phi the
+    azimuthal angle. uses scipy.special.sph_harm_y (scipy >= 1.15) when available and
+    falls back to the older scipy.special.sph_harm, which was removed in scipy 1.17.
+    """
+    if hasattr(scipy.special, 'sph_harm_y'):
+        return scipy.special.sph_harm_y(l, m, theta, phi)
+    return scipy.special.sph_harm(m, l, phi, theta)
 
 # GTH pseudopotential parameters
 class gth_pseudopotential_parameters():
@@ -206,7 +217,7 @@ def get_spherical_harmonics_and_projectors_gth(gv, gth_params):
 
         for l in range(lmax):
             for m in range(-l,l+1):
-                spherical_harmonics_lm[l, m+l, :] = scipy.special.sph_harm(m, l, phigv, thetagv)
+                spherical_harmonics_lm[l, m+l, :] = _sph_harm(l, m, thetagv, phigv)
             for i in range(imax):
                 projector_li[center, l, i, :] = pbcgto.pseudo.pp.projG_li(rgv, l, i, gth_params[center].rl[l])
 
@@ -214,7 +225,61 @@ def get_spherical_harmonics_and_projectors_gth(gv, gth_params):
 
     return spherical_harmonics_lm, projector_li, legendre
 
-#def nonlocal_pseudopotential_on_orbitals(basis, kid, ne, nmo, phi_r, C, T, v_r, xc, occupation_numbers, adiabatic_exchange_lambda):
+def get_nonlocal_projectors(basis, kid):
+
+    """
+
+    Build (and cache on the basis object) the GTH non-local projectors for a k-point.
+
+    The non-local operator is
+
+        V_nl |c> = 1/omega sum_{center, l, m, i, j} |b_{lmi}> h^l_{ij} <b_{lmj}|c>
+
+    with b_{lmi}(g) = p^l_i(|k+g|) Y_lm(k+g) S_center(g). The projectors depend only
+    on the geometry and the basis, so they are built once per k-point.
+
+    :param basis: plane wave basis information
+    :param kid: index for a given k-point
+
+    :return B: (n_projectors, npw) matrix of projectors b_{lmi}(g), all centers stacked
+    :return D: (n_projectors, n_projectors) block-diagonal matrix of h^l_{ij} / omega
+
+    """
+
+    cache = basis.__dict__.setdefault('_nl_projector_cache', {})
+    if kid in cache:
+        return cache[kid]
+
+    # list of indices for basis functions for this k-point
+    gkind = basis.kg_to_g[kid, :basis.n_plane_waves_per_k[kid]]
+
+    # spherical harmonics and projectors in the basis of PWs for this k-point
+    sphg, pg, _ = get_spherical_harmonics_and_projectors_gth(basis.kpts[kid] + basis.g[gkind], basis.gth_params)
+
+    rows = []
+    blocks = []
+    for center in range(len(basis.gth_params)):
+        imax = basis.gth_params[center].imax
+        lmax = basis.gth_params[center].lmax
+        SI = basis.SI[center, gkind]
+        for l in range(lmax):
+            h = basis.gth_params[center].hgth[l, :imax, :imax]
+            for m in range(2 * l + 1):
+                for i in range(imax):
+                    rows.append(pg[center, l, i, :] * sphg[l, m, :] * SI)
+                blocks.append(h)
+
+    npw = len(gkind)
+    if len(rows) == 0:
+        B = np.zeros((0, npw), dtype='complex128')
+        D = np.zeros((0, 0), dtype='float64')
+    else:
+        B = np.array(rows)
+        D = scipy.linalg.block_diag(*blocks) / basis.omega
+
+    cache[kid] = (B, D)
+    return B, D
+
 def nonlocal_pseudopotential_on_orbitals(basis, kid, c):
 
     """
@@ -223,68 +288,16 @@ def nonlocal_pseudopotential_on_orbitals(basis, kid, c):
 
     :param basis: plane wave basis information
     :param kid: index for a given k-point
-    :param c: orbitals, in reciprocal space
-
+    :param c: orbitals, in reciprocal space (npw,) or (npw, n)
 
     :return Vnl_c: the action of Vnl on the orbials
 
     """
 
-    # list of indices for basis functions for this k-point
-    gkind = basis.kg_to_g[kid, :basis.n_plane_waves_per_k[kid]]
+    B, D = get_nonlocal_projectors(basis, kid)
 
-    # basis functions for this k-point
-    gk = basis.g[gkind]
-
-    # spherical harmonics and projectors in the basis of PWs for this K-point
-    sphg, pg, legg = get_spherical_harmonics_and_projectors_gth(basis.kpts[kid] + gk, basis.gth_params)
-
-    # number of atoms
-    natom = len(basis.gth_params)
-
-    # number of plane waves for this k-point
-    npw = basis.n_plane_waves_per_k[kid]
-
-    Vnl_c = np.zeros_like(c)
-    for center in range(natom):
-        imax = basis.gth_params[center].imax
-        lmax = basis.gth_params[center].lmax
-    
-        h = basis.gth_params[center].hgth[:lmax, :imax, :imax] # lij -> (lmax, imax, imax)
-        p = pg[center][:lmax, :imax, :] # lig -> (lmax, imax, npw)
-        SI = basis.SI[center, gkind] # (npw,)
-
-        # pre-multiply p and SI
-        p_SI = p * SI[None, None, :]
-
-        # subset of spherical harmonics container
-        sphg_subset = sphg[:lmax, :2*lmax+1, :]
-        mask = np.zeros((lmax, 2*lmax+1, 1), dtype=int)
-        for l in range (lmax):
-            mask[l, :2*l+1, 0] = 1
-        Y = mask * sphg_subset
-
-        proj_c = np.einsum('ljg,lmg,g...->lmj...', p_SI.conj(), Y.conj(), c, optimize=True)
-        h_proj = np.einsum('lij,lmj...->lim...', h, proj_c)
-        Vnl_c_update = np.einsum('lim...,lig,lmg->g...', h_proj, p_SI, Y, optimize=True)
-
-        Vnl_c += Vnl_c_update.reshape(Vnl_c.shape)
-
-        #proj_c = np.zeros([lmax, 2*lmax+1, imax], dtype = 'complex128')
-        #for l in range(lmax):
-        #    for m in range(2*l+1):
-        #        for j in range(imax):
-        #            proj = p[l, j, :] * sphg[l, m] * SI
-        #            proj_c[l, m, j] = np.dot(proj.conj(), c)
-        #h_proj = np.einsum('lij,lmj->lim', h, proj_c)
-        #for l in range(lmax):
-        #    for m in range(2*l+1):
-        #        for i in range(imax):
-        #            proj = p[l, i, :] * sphg[l, m] * SI
-        #            Vnl_c += h_proj[l, i, m] * proj.reshape(-1,1)
-
-    Vnl_c /= basis.omega
-    return Vnl_c
+    # V c = B^T D (B^* c)
+    return B.T @ (D @ (B.conj() @ c))
 
 def get_nonlocal_pseudopotential_gth(SI, sphg, pg, gind, gth_params, omega):
 
