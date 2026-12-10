@@ -55,51 +55,22 @@ def get_plane_wave_basis(ke_cutoff, a, b):
     reciprocal_max_dim_2 = int( np.ceil( (np.sqrt(2.0*4.0*ke_cutoff) / (2.0 * np.pi) ) * np.linalg.norm(a[1]) + 1.0))
     reciprocal_max_dim_3 = int( np.ceil( (np.sqrt(2.0*4.0*ke_cutoff) / (2.0 * np.pi) ) * np.linalg.norm(a[2]) + 1.0))
 
-    # g, g2, and miller indices
-    g = np.empty(shape=[0,3],dtype='float64')
-    g2 = np.empty(shape=[0,0],dtype='complex128')
-    miller = np.empty(shape=[0,3],dtype='int')
+    # build all possible sets of miller indices (same ordering as nested i, j, k loops)
+    ivals = np.arange(-reciprocal_max_dim_1, reciprocal_max_dim_1+1)
+    jvals = np.arange(-reciprocal_max_dim_2, reciprocal_max_dim_2+1)
+    kvals = np.arange(-reciprocal_max_dim_3, reciprocal_max_dim_3+1)
+    ijk_vals = cartesian_prod([ivals, jvals, kvals])
 
-    for i in np.arange(-reciprocal_max_dim_1, reciprocal_max_dim_1+1):
-        for j in np.arange(-reciprocal_max_dim_2, reciprocal_max_dim_2+1):
-            for k in np.arange(-reciprocal_max_dim_3, reciprocal_max_dim_3+1):
+    # G = i * b[0] + j * b[1] + k * b[2] and |G|^2
+    gvals = ijk_vals @ np.asarray(b)
+    g2vals = np.einsum('ix,ix->i', gvals, gvals)
 
-                # G vector
-                gtmp = i * b[0] + j * b[1] + k * b[2]
+    # ke_cutoff for density is 4 times ke_cutoff for orbitals
+    mask = g2vals / 2.0 <= 4.0 * ke_cutoff
 
-                # |G|^2
-                g2tmp = np.dot(gtmp, gtmp)
-
-                # ke_cutoff for density is 4 times ke_cutoff for orbitals
-                if (g2tmp/2.0 <= 4.0 * ke_cutoff):
-
-                    # collect G vectors
-                    g = np.concatenate( (g, np.expand_dims(gtmp,axis=0) ) ) 
-
-                    # |G|^2
-                    g2 = np.append(g2, g2tmp) 
-
-                    # list of miller indices for G vectors
-                    miller = np.concatenate( (miller, np.expand_dims(np.array([i, j, k]), axis = 0) ) )
-
-    ## build all possible sets of miller indices
-    #ivals = np.arange(-reciprocal_max_dim_1, reciprocal_max_dim_1+1)
-    #jvals = np.arange(-reciprocal_max_dim_2, reciprocal_max_dim_2+1)
-    #kvals = np.arange(-reciprocal_max_dim_3, reciprocal_max_dim_3+1)
-    #ijk_vals = cartesian_prod([ivals, jvals, kvals])
-    ## get g-values i * b[0] + j * b[1] + k * b[2]
-    #gvals = ijk_vals @ b
-    ## compute g^2
-    #g2vals = np.einsum('ix,ix->i', gvals, gvals)
-    ## get items that are below cutoff
-    #density_cutoff_mask = np.where(g2vals/2 <= 4 * ke_cutoff)[0]
-    #gvals_below_cutoff = gvals[density_cutoff_mask]
-    #g2vals_below_cutoff = g2vals[density_cutoff_mask]
-    #miller_below_cutoff = ijk_vals[density_cutoff_mask]
-
-    #g = gvals_below_cutoff
-    #g2 = g2vals_below_cutoff
-    #miller = miller_below_cutoff
+    g = gvals[mask]
+    g2 = g2vals[mask].astype('complex128')
+    miller = ijk_vals[mask].astype('int')
 
     # reciprocal_max_dim contains the maximum dimension for reciprocal basis
     reciprocal_max_dim = [int(np.amax(miller[:, 0])), int(np.amax(miller[:, 1])), int(np.amax(miller[:, 2]))]
@@ -109,8 +80,7 @@ def get_plane_wave_basis(ke_cutoff, a, b):
 
     # miller_to_g maps the miller indices to the index of G
     miller_to_g = np.ones(real_space_grid_dim, dtype = 'int')
-    for i in range(len(g)):
-        miller_to_g[miller[i, 0] + reciprocal_max_dim[0], miller[i, 1] + reciprocal_max_dim[1], miller[i, 2] + reciprocal_max_dim[2]] = i
+    miller_to_g[miller[:, 0] + reciprocal_max_dim[0], miller[:, 1] + reciprocal_max_dim[1], miller[:, 2] + reciprocal_max_dim[2]] = np.arange(len(g))
 
     #increment the size of the real space grid until it is FFT-ready (only contains factors of 2, 3, or 5)
     for i in range( len(real_space_grid_dim) ):
@@ -235,17 +205,14 @@ class plane_wave_basis():
         self.inv_g2[mask] = 1.0 / self.g2[mask]
 
         # precompute flat index in FFT grid ordering for each compact G index
-        self.flat_idx = np.empty(len(self.g), dtype=np.int64)
-        for myg in range(len(self.g)):
-            ix, iy, iz = get_miller_indices(myg, self)
-            self.flat_idx[myg] = np.ravel_multi_index((ix, iy, iz), self.real_space_grid_dim)
+        # (negative miller indices wrap around, as in get_miller_indices)
+        wrapped = np.mod(self.miller, np.asarray(self.real_space_grid_dim))
+        self.flat_idx = np.ravel_multi_index(tuple(wrapped.T), self.real_space_grid_dim).astype(np.int64)
 
         # precompute linear grid indices for each k-point
         self.grid_idx_k = []
         for kid in range ( len(self.kpts) ):
-            ijk = np.array([get_miller_indices(ik, self) for ik in self.kg_to_g[kid, :self.n_plane_waves_per_k[kid]]])
-            coords = tuple(ijk.T)
-            self.grid_idx_k.append(np.ravel_multi_index(coords, self.real_space_grid_dim))
+            self.grid_idx_k.append(self.flat_idx[self.kg_to_g[kid, :self.n_plane_waves_per_k[kid]]])
 
 
 
@@ -265,36 +232,18 @@ def get_plane_waves_per_k(ke_cutoff, k, g):
     """
 
     # n_plane_waves_per_k has dimension len(k) and indicates the number of orbital G vectors for each k-point
-
-    n_plane_waves_per_k = np.zeros(len(k), dtype = 'int')
-
+    # kg_to_g maps basis for specific k-point to original plane wave basis (padded to the largest k-point basis)
+    in_sphere = []
     for i in range(len(k)):
-        for j in range(len(g)):
-            # a basis function
-            kgtmp = k[i] + g[j]
+        kg = k[i] + g
+        kg2 = np.einsum('ix,ix->i', kg, kg)
+        in_sphere.append(np.where(kg2 / 2.0 <= ke_cutoff)[0])
 
-            # that basis function squared
-            kg2tmp = np.dot(kgtmp,kgtmp)
+    n_plane_waves_per_k = np.array([len(idx) for idx in in_sphere], dtype = 'int')
 
-            if(kg2tmp/2.0 <= ke_cutoff):
-                n_plane_waves_per_k[i] += 1
-
-    # kg_to_g maps basis for specific k-point to original plane wave basis
     kg_to_g = np.ones((len(k), np.amax(n_plane_waves_per_k)), dtype = 'int')
-
     for i in range(len(k)):
-        ind = 0
-        for j in range(len(g)):
-
-            # a basis function
-            kgtmp = k[i]+g[j]
-
-            # that basis function squared
-            kg2tmp=np.dot(kgtmp,kgtmp)
-
-            if(kg2tmp / 2.0 <= ke_cutoff):
-                kg_to_g[i, ind] = j
-                ind += 1
+        kg_to_g[i, :n_plane_waves_per_k[i]] = in_sphere[i]
 
     return n_plane_waves_per_k, kg_to_g
 

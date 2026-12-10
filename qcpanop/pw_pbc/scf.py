@@ -75,25 +75,21 @@ def get_exact_exchange_energy(basis, phi_r, N, C, occupation_numbers):
 
     """
 
-    # accumulate exchange energy and matrix
+    # accumulate exchange energy
     exchange_energy = 0.0
 
-    for i in range(0, N):
-        if occupation_numbers[i] == 0.0:
+    phi = np.asarray(phi_r[:N])
+    occ = np.asarray(occupation_numbers[:N], dtype='float64')
+
+    for j in range(0, N):
+        if occ[j] == 0.0:
             continue
-        for j in range(0, N):
-            if occupation_numbers[j] == 0.0:
-                continue
 
-            # Cij(r') = phi_i(r') phi_j*(r')
-            # Cij(g) = FFT[Cij(r')]
-            tmp = np.fft.ifftn(phi_r[j].conj() * phi_r[i])
-            Cij = tmp.ravel()[basis.flat_idx]
+        # Cij(g) = FFT[ phi_i(r') phi_j*(r') ] for all i at once
+        Cij = np.fft.ifftn(phi_r[j].conj()[None, ...] * phi, axes=(1, 2, 3)).reshape(N, -1)[:, basis.flat_idx]
 
-            # Kij(g) = Cij(g) * FFT[1/|r-r'|]
-            Kij = Cij * basis.inv_g2
-
-            exchange_energy += occupation_numbers[i] * occupation_numbers[j] * np.sum( Cij.conj() * Kij )
+        # sum_i f_i f_j sum_g |Cij(g)|^2 / |g|^2
+        exchange_energy += occ[j] * np.einsum('i,ig,g->', occ, np.abs(Cij)**2, basis.inv_g2)
 
     return -2.0 * np.pi / basis.omega * exchange_energy
 
@@ -318,6 +314,73 @@ def get_nuclear_electronic_potential(cell, basis, valence_charges = None):
 
     return vneG
 
+def to_real_space(basis, kid, c):
+    """
+    transform orbitals from the plane-wave basis of a k-point to the real-space grid
+
+    :param basis: plane wave basis information
+    :param kid: index for a given k-point
+    :param c: orbital coefficients, (npw, n)
+
+    :return phi: orbitals on the real-space grid, (n, n1, n2, n3)
+    """
+    n = c.shape[1]
+    if n == 0:
+        return np.zeros((0,) + tuple(basis.real_space_grid_dim), dtype='complex128')
+    tmp = np.zeros((n, np.prod(basis.real_space_grid_dim)), dtype='complex128')
+    tmp[:, basis.grid_idx_k[kid]] = c.T
+    tmp = tmp.reshape((n,) + tuple(basis.real_space_grid_dim))
+    return np.fft.fftn(tmp, axes=(1, 2, 3))
+
+def to_reciprocal_space(basis, kid, f):
+    """
+    transform functions on the real-space grid to the plane-wave basis of a k-point
+
+    :param basis: plane wave basis information
+    :param kid: index for a given k-point
+    :param f: functions on the real-space grid, (n, n1, n2, n3)
+
+    :return: coefficients in the plane-wave basis for this k-point, (npw, n)
+    """
+    n = f.shape[0]
+    if n == 0:
+        return np.zeros((len(basis.grid_idx_k[kid]), 0), dtype='complex128')
+    tmp = np.fft.ifftn(f, axes=(1, 2, 3)).reshape(n, -1)
+    return tmp[:, basis.grid_idx_k[kid]].T
+
+def exchange_on_orbitals(basis, phi_r, phi, occupation_numbers):
+    """
+    action of the exchange operator built from the orbitals phi_r on the functions phi
+
+        K phi_i(r) = -4 pi / omega sum_j f_j phi_j(r) FFT^-1[ FFT[phi_j^*(r) phi_i(r)] / |g|^2 ]
+
+    :param basis: plane wave basis information
+    :param phi_r: orbitals defining the exchange operator, real space, (nmo, n1, n2, n3)
+    :param phi: functions to act on, real space, (n, n1, n2, n3)
+    :param occupation_numbers: occupation numbers of the orbitals in phi_r
+
+    :return K_phi: exchange operator acting on phi, real space, (n, n1, n2, n3)
+    """
+    n = phi.shape[0]
+    K_phi = np.zeros_like(phi)
+    Kij_G = np.zeros((n, np.prod(basis.real_space_grid_dim)), dtype='complex128')
+    for j in range(len(phi_r)):
+        if occupation_numbers[j] == 0.0:
+            continue
+
+        # Cij(g) = FFT[phi_j^*(r') phi_i(r')] for all i at once
+        Cij = np.fft.ifftn(phi_r[j].conj()[None, ...] * phi, axes=(1, 2, 3)).reshape(n, -1)[:, basis.flat_idx]
+
+        # Kij(g) = Cij(g) * FFT[1/|r-r'|]
+        Kij_G[:] = 0.0
+        Kij_G[:, basis.flat_idx] = Cij * basis.inv_g2
+
+        # Kij(r) = FFT^-1[Kij(g)], accumulate sum_j f_j Kij(r) phi_j(r)
+        Kij_r = np.fft.fftn(Kij_G.reshape(phi.shape), axes=(1, 2, 3))
+        K_phi += occupation_numbers[j] * Kij_r * phi_r[j][None, ...]
+
+    return K_phi * (-4.0 * np.pi / basis.omega)
+
 def get_density(basis, C, Ne, Nmo, kid, occupation_numbers):
     """
 
@@ -331,25 +394,13 @@ def get_density(basis, C, Ne, Nmo, kid, occupation_numbers):
     :param occupation_numbers: a list of occupation numbers (0, 1, or fermi-dirac for smearing)
 
     :return rho: the density
-    :return phi_r: the molecular orbitals in real space 
+    :return phi_r: the molecular orbitals in real space, (Nmo, n1, n2, n3)
 
     """
 
-    phi_r = []
-    rho = np.zeros(basis.real_space_grid_dim, dtype = 'float64')
-    for pp in range(Nmo):
-
-        phi = np.zeros(basis.real_space_grid_dim,dtype = 'complex128')
-
-        for tt in range( basis.n_plane_waves_per_k[kid] ):
-
-            ik = basis.kg_to_g[kid][tt]
-            phi[ get_miller_indices(ik, basis) ] = C[tt, pp]
-
-        phi = np.fft.fftn(phi) 
-        phi_r.append(phi)
-
-        rho += np.absolute(phi)**2.0 / basis.omega * occupation_numbers[pp]
+    phi_r = to_real_space(basis, kid, C[:, :Nmo])
+    occ = np.asarray(occupation_numbers[:Nmo], dtype='float64')
+    rho = np.einsum('p,pijk->ijk', occ, np.abs(phi_r)**2) / basis.omega
 
     return ( 1.0 / len(basis.kpts) ) * rho, phi_r
 
@@ -369,63 +420,27 @@ def fock_on_orbitals(basis, kid, ne, nmo, phi_r, C, T, v_r, xc, occupation_numbe
     :param occupation_numbers: a list of occupation numbers (0, 1, or fermi-dirac for smearing)
     :param jellium: is this jellium? should we worry about the pseudopotential?
 
-    :return F_c: the action of the fock matrix on the orbials
+    :return F_c: the action of the fock matrix on the orbials (without exchange)
     :return Ki: exchange operator acting on orbitals, i, in reciprocal space
     :return exchange: the exchange matrix
     """
 
-    Kij_G = np.zeros(basis.real_space_grid_dim, dtype = 'complex128')
-    Ki = np.zeros((basis.n_plane_waves_per_k[kid], nmo), dtype='complex128')
-    F_c = np.zeros((basis.n_plane_waves_per_k[kid], nmo), dtype='complex128')
-    exchange = np.zeros((basis.n_plane_waves_per_k[kid], nmo), dtype='complex128')
-    for i in range (nmo):
+    npw = basis.n_plane_waves_per_k[kid]
+    phi = np.asarray(phi_r[:nmo])
 
-        # exchange
-        Ki_r = np.zeros(basis.real_space_grid_dim, dtype = 'complex128')
-        if xc == 'hf':
-            for j in range(0, nmo): # note, this has changed from ne to nmo with the introduction of occupation_numbers
+    # kinetic energy and local potential
+    F_c = T[kid][:, None] * C[kid][:, :nmo] + to_reciprocal_space(basis, kid, v_r[None, ...] * phi)
 
-                # Cij(r') = phi_i(r') phi_j*(r')
-                # Cij(g) = FFT[Cij(r')]
-                tmp = np.fft.ifftn(phi_r[j].conj() * phi_r[i])
-                Cij = tmp.ravel()[basis.flat_idx]
+    # exchange
+    if xc == 'hf' and nmo > 0:
+        Ki = to_reciprocal_space(basis, kid, exchange_on_orbitals(basis, phi, phi, occupation_numbers))
+    else:
+        Ki = np.zeros((npw, nmo), dtype='complex128')
 
-                # Kij(g) = Cij(g) * FFT[1/|r-r'|]
-                Kij_G[:] = 0.0
-                Kij_G.ravel()[basis.flat_idx] = Cij * basis.inv_g2 #Kij
+    if not jellium and basis.use_pseudopotential and nmo > 0:
+        F_c += nonlocal_pseudopotential_on_orbitals(basis, kid, C[kid][:, :nmo])
 
-                # Kij(r) = FFT^-1[Kij(g)]
-                Kij_r = np.fft.fftn(Kij_G)
-
-                # action of K on an occupied orbital, i: 
-                # Ki(r) = sum_j Kij(r) phi_j(r)
-                Ki_r += Kij_r * phi_r[j] * occupation_numbers[j]
-
-            Ki_r *= -4.0 * np.pi / basis.omega
-
-        # action of potential on orbitals in real space, then transform to reciprocal space
-        tmp_vphi = v_r * phi_r[i] #+ Ki_r # real space, 3d
-        tmp_vphi = np.fft.ifftn(tmp_vphi) # reciprocal space, 3d
-        tmp_vphi = tmp_vphi.ravel()[basis.flat_idx] # reciprocal space, large flattened basis
-
-        F_c[:,i] = T[kid] * C[kid][:, i] + tmp_vphi[basis.kg_to_g[kid, :basis.n_plane_waves_per_k[kid]]] # map last term to small flattened basis
-
-        # for ace
-        tmp_Ki = Ki_r.copy() # real space, 3d
-        tmp_Ki = np.fft.ifftn(tmp_Ki) # reciprocal space, 3d
-        tmp_Ki = tmp_Ki.ravel()[basis.flat_idx] # reciprocal space, large flattened basis
-        Ki[:,i] = tmp_Ki[basis.kg_to_g[kid, :basis.n_plane_waves_per_k[kid]]] # reciprocal space, small flattened basis
-
-        # non-ace exchange
-        tmp_exch = Ki_r.copy() # real space, 3d
-        tmp_exch = np.fft.ifftn(tmp_exch) # reciprocal space, 3d
-        tmp_exch = tmp_exch.ravel()[basis.flat_idx] # reciprocal space, large flattened basis
-        exchange[:,i] = tmp_exch[basis.kg_to_g[kid, :basis.n_plane_waves_per_k[kid]]] # map last term to small flattened basis
-
-    if not jellium and basis.use_pseudopotential: 
-        F_c += nonlocal_pseudopotential_on_orbitals(basis, kid, C[kid])
-
-    return F_c, Ki, exchange
+    return F_c, Ki, Ki.copy()
 
 def fock_on_orbitals_using_ace(basis, kid, ne, nmo, phi_r, c, T, v_r, xc, Ki, B_ace, ace_exchange, occupation_numbers, jellium):
     """
@@ -436,7 +451,7 @@ def fock_on_orbitals_using_ace(basis, kid, ne, nmo, phi_r, c, T, v_r, xc, Ki, B_
     :param ne: number of electrons
     :param nmo: number of bands (could be larger than ne)
     :param phi_r: orbitals, in real space
-    :param C: orbitals, in reciprocal space
+    :param c: orbitals, in reciprocal space: (npw,) or (npw, n)
     :param T: diagonal of the kinetic energy matrix, in reciprocal space
     :param v_r: the potential (coulomb + local pseudopotential + xc), in real space
     :param xc: the exchange-correlation functional
@@ -449,73 +464,28 @@ def fock_on_orbitals_using_ace(basis, kid, ne, nmo, phi_r, c, T, v_r, xc, Ki, B_
     :return F @ c: action of fock operator on the orbitals in reciprococal space
     """
 
-    # LinearOperator may hand us a 1D vector (newer scipy) or an (npw, 1) column
+    # LinearOperator hands us a 1D vector (matvec) or a block of vectors (matmat)
     input_shape = c.shape
     c = c.reshape(c.shape[0], -1)
 
-    # orbital in real space
-    current_phi = np.zeros([np.prod(basis.real_space_grid_dim), c.shape[1]], dtype=np.complex128) # lobpcg
-    current_phi[basis.grid_idx_k[kid]] = c
-    current_phi = current_phi.reshape(basis.real_space_grid_dim)
-    current_phi = np.fft.fftn(current_phi) 
+    # orbitals in real space
+    current_phi = to_real_space(basis, kid, c)
 
-    # exchange
-    Kij_G = np.zeros(basis.real_space_grid_dim, dtype = 'complex128')
-    Ki_r = np.zeros(basis.real_space_grid_dim, dtype = 'complex128')
-    if xc == 'hf' and not ace_exchange:
-        for j in range(0, nmo): # note, this has changed from ne to nmo with the introduction of occupation_numbers
+    # kinetic energy and local potential
+    F_c = T[kid][:, None] * c + to_reciprocal_space(basis, kid, v_r[None, ...] * current_phi)
 
-            # Cij(r') = phi_i(r') phi_j*(r')
-            # Cij(g) = FFT[Cij(r')]
-            tmp = np.fft.ifftn(phi_r[j].conj() * current_phi)
-            Cij = tmp.ravel()[basis.flat_idx]
-
-            # Kij(g) = Cij(g) * FFT[1/|r-r'|]
-            Kij_G[:] = 0.0
-            Kij_G.ravel()[basis.flat_idx] = Cij * basis.inv_g2 #Kij
-
-            # Kij(r) = FFT^-1[Kij(g)]
-            Kij_r = np.fft.fftn(Kij_G)
-
-            # action of K on an occupied orbital, i: 
-            # Ki(r) = sum_j Kij(r) phi_j(r)
-            Ki_r += Kij_r * phi_r[j] * occupation_numbers[j]
-
-        Ki_r *= -4.0 * np.pi / basis.omega
-
-    # action of potential on orbitals in real space, then transform to reciprocal space
-    tmp_vphi = v_r * current_phi  # real space, 3d
-    tmp_vphi = np.fft.ifftn(tmp_vphi) # reciprocal space, 3d
-    tmp_vphi = tmp_vphi.ravel()[basis.flat_idx] # reciprocal space, large flattened basis
-    tmp_vphi = tmp_vphi[basis.kg_to_g[kid, :basis.n_plane_waves_per_k[kid]]] # reciprocal space, small flattened basis
-    tmp_vphi = tmp_vphi.reshape(c.shape) # for lobpcg
-
-    #F_c = T[kid] * c + tmp # eigsh
-    F_c = T[kid][:, None] * c + tmp_vphi  # lobpcg
-
-    if not jellium and basis.use_pseudopotential: 
+    if not jellium and basis.use_pseudopotential:
         F_c += nonlocal_pseudopotential_on_orbitals(basis, kid, c)
 
     if xc == 'hf':
         if ace_exchange :
 
-            # (< phi_j | K) | c >
-            tmp = Ki.conj().T @ c
-            # sum_j B_{ij} < phi_j | K | c > 
-            tmp = B_ace @ tmp 
-            # sum_i K | phi_i >  B_{ij} < phi_j | K | c >
-            ace = Ki @ tmp 
+            # sum_ij K | phi_i >  B_{ij} < phi_j | K | c >
+            F_c += Ki @ (B_ace @ (Ki.conj().T @ c))
 
-            F_c += ace
- 
         else :
 
-            tmp_exch = Ki_r # real space, 3d
-            tmp_exch = np.fft.ifftn(tmp_exch) # reciprocal space, 3d
-            tmp_exch = tmp_exch.ravel()[basis.flat_idx] # reciprocal space, large flattened basis
-            tmp_exch = tmp_exch[basis.kg_to_g[kid, :basis.n_plane_waves_per_k[kid]]] # reciprocal space, small flattened basis
-            tmp_exch = tmp_exch.reshape(c.shape) # for lobpcg
-            F_c += tmp_exch
+            F_c += to_reciprocal_space(basis, kid, exchange_on_orbitals(basis, phi_r, current_phi, occupation_numbers))
 
     return F_c.reshape(input_shape)
 
@@ -582,10 +552,7 @@ def compute_local_potentials(rho_alpha, rho_beta, v_ne, basis, xc, libxc_x_funct
     """
 
     # coulomb potential
-    tmp = np.fft.ifftn(rho_alpha + rho_beta)
-    rhog = np.zeros(len(basis.g), dtype = 'complex128')
-    for myg in range( len(basis.g) ):
-        rhog[myg] = tmp[ get_miller_indices(myg, basis) ]
+    rhog = np.fft.ifftn(rho_alpha + rho_beta).ravel()[basis.flat_idx]
 
     v_coulomb = 4.0 * np.pi * rhog * basis.inv_g2
 
@@ -601,7 +568,6 @@ def compute_local_potentials(rho_alpha, rho_beta, v_ne, basis, xc, libxc_x_funct
     if xc != 'hf' :
 
         v_xc_alpha, v_xc_beta = get_xc_potential(xc, basis, rho_alpha, rho_beta, libxc_x_functional, libxc_c_functional)
-        xc_energy = get_xc_energy(xc, basis, rho_alpha, rho_beta, libxc_x_functional, libxc_c_functional)
 
         v_alpha += v_xc_alpha
         v_beta +=  v_xc_beta
@@ -1048,8 +1014,8 @@ def uks(cell, basis,
             def lobpcg_beta(c):
                 return fock_on_orbitals_using_ace(basis, kid, nbeta, nmo_beta, phi_beta[kid], c, T, v_beta_r, xc, Ki_beta[kid], B_beta_ace[kid], ace_exchange, occ_num_beta, jellium)
 
-            Fa_C = LinearOperator((basis.n_plane_waves_per_k[kid], basis.n_plane_waves_per_k[kid]), matvec=lobpcg_alpha, dtype='complex128')
-            Fb_C = LinearOperator((basis.n_plane_waves_per_k[kid], basis.n_plane_waves_per_k[kid]), matvec=lobpcg_beta, dtype='complex128')
+            Fa_C = LinearOperator((basis.n_plane_waves_per_k[kid], basis.n_plane_waves_per_k[kid]), matvec=lobpcg_alpha, matmat=lobpcg_alpha, dtype='complex128')
+            Fb_C = LinearOperator((basis.n_plane_waves_per_k[kid], basis.n_plane_waves_per_k[kid]), matvec=lobpcg_beta, matmat=lobpcg_beta, dtype='complex128')
 
             epsilon_alpha[kid], Calpha[kid] = scipy.sparse.linalg.lobpcg(Fa_C, Calpha[kid], largest=False, maxiter=200, tol=d_convergence*1e-1)
             if not jellium:
