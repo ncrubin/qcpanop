@@ -36,6 +36,10 @@ def orthonormalize(C):
     :return C_new: orthonormalized orbitals
     """
 
+    # nothing to do for an empty set of orbitals (e.g., nbeta = 0)
+    if C.shape[1] == 0:
+        return C
+
     # overlap matrix
     S = C.conj().T @ C
 
@@ -75,201 +79,96 @@ def get_exact_exchange_energy(basis, phi_r, N, C, occupation_numbers):
     exchange_energy = 0.0
 
     for i in range(0, N):
+        if occupation_numbers[i] == 0.0:
+            continue
         for j in range(0, N):
+            if occupation_numbers[j] == 0.0:
+                continue
 
             # Cij(r') = phi_i(r') phi_j*(r')
             # Cij(g) = FFT[Cij(r')]
-            tmp = np.fft.ifftn(phi_r[j].conj() * phi_r[i]) * occupation_numbers[i] * occupation_numbers[j]
+            tmp = np.fft.ifftn(phi_r[j].conj() * phi_r[i])
             Cij = tmp.ravel()[basis.flat_idx]
 
             # Kij(g) = Cij(g) * FFT[1/|r-r'|]
             Kij = Cij * basis.inv_g2
 
-            exchange_energy += np.sum( Cij.conj() * Kij )
+            exchange_energy += occupation_numbers[i] * occupation_numbers[j] * np.sum( Cij.conj() * Kij )
 
     return -2.0 * np.pi / basis.omega * exchange_energy
 
-def get_xc_potential(xc, basis, rho_alpha, rho_beta, libxc_x_functional, libxc_c_functional):
+def is_gga(xc):
     """
+    does this functional depend on the density gradient?
 
-    evaluate the exchange-correlation energy
+    :param xc: the exchange-correlation functional name
+    :return: True if any component is a GGA
+    """
+    return any(name is not None and name.startswith('gga_') for name in functional_name_dict[xc])
+
+def get_fft_grid_g_vectors(basis):
+    """
+    Cartesian G vectors for every point of the full FFT grid, consistent with
+    the convention used in this code: f(r) = fftn(f(G)) = sum_G f(G) exp(-iG.r)
+    and f(G) = ifftn(f(r)). Nyquist frequencies (even grid dimensions) are zeroed
+    so that derivatives of real functions remain real.
+
+    :param basis: plane wave basis information
+    :return gvec: (3, n1, n2, n3) array of Cartesian G vectors
+    """
+    dims = basis.real_space_grid_dim
+    freqs = []
+    for n in dims:
+        f = np.fft.fftfreq(n) * n
+        if n % 2 == 0:
+            f[n // 2] = 0.0
+        freqs.append(f)
+    m1, m2, m3 = np.meshgrid(*freqs, indexing='ij')
+    b = basis.b
+    gvec = np.empty((3,) + tuple(dims), dtype='float64')
+    for x in range(3):
+        gvec[x] = m1 * b[0, x] + m2 * b[1, x] + m3 * b[2, x]
+    return gvec
+
+def spectral_gradient(f, gvec):
+    """
+    Cartesian gradient of a periodic real-space function via FFT
+
+    with f(r) = sum_G f(G) exp(-iG.r), df/dx = sum_G (-i G_x) f(G) exp(-iG.r)
+
+    :param f: real-space function on the FFT grid
+    :param gvec: (3, n1, n2, n3) G vectors from get_fft_grid_g_vectors
+    :return: (3, n1, n2, n3) array containing df/dx, df/dy, df/dz
+    """
+    fg = np.fft.ifftn(f)
+    return np.array([np.fft.fftn(-1j * gvec[x] * fg).real for x in range(3)])
+
+def spectral_divergence(v, gvec):
+    """
+    divergence of a periodic real-space vector field via FFT
+
+    :param v: (3, n1, n2, n3) vector field
+    :param gvec: (3, n1, n2, n3) G vectors from get_fft_grid_g_vectors
+    :return: div v on the real-space grid
+    """
+    div_g = np.zeros(v.shape[1:], dtype='complex128')
+    for x in range(3):
+        div_g += -1j * gvec[x] * np.fft.ifftn(v[x])
+    return np.fft.fftn(div_g).real
+
+def get_libxc_input(xc, basis, rho_alpha, rho_beta):
+    """
+    pack the density (and, for GGAs, the contracted gradients) in libxc format
 
     :param xc: the exchange-correlation functional name
     :param basis: plane wave basis information
     :param rho_alpha: the alpha spin density (real space)
     :param rho_beta: the beta spin density (real space)
-    :param libxc_x_functional: the exchange functional
-    :param libxc_c_functional: the correlation functional
-    :return xc_alpha: the exchange-correlation energy (alpha)
-    :return xc_beta: the exchange-correlation energy (beta)
-
+    :return inp: libxc input dictionary
+    :return grad_alpha: (3, n1, n2, n3) gradient of rho_alpha (None for LDA)
+    :return grad_beta: (3, n1, n2, n3) gradient of rho_beta (None for LDA)
+    :return gvec: FFT-grid G vectors (None for LDA)
     """
-
-
-    v_xc_alpha = np.zeros(len(basis.g), dtype = 'complex128')
-    v_xc_beta = np.zeros(len(basis.g), dtype = 'complex128')
-
-    if xc != 'hf' :
-
-        # libxc wants a list of density elements [alpha[0], beta[0], alpha[1], beta[1], etc.]
-        combined_rho = np.zeros((2 * np.prod(basis.real_space_grid_dim[:3])))
-        combined_rho[::2] = rho_alpha.ravel(order='C')
-        combined_rho[1::2] = rho_beta.ravel(order='C')
-
-        # contracted gradient: del rho . del rho as [aa[0], ab[0], bb[0], aa[1], etc.]
-        contracted_gradient = np.zeros( [3 * basis.real_space_grid_dim[0] * basis.real_space_grid_dim[1] * basis.real_space_grid_dim[2]] )
-
-        # box size
-        a = basis.a
-        xdim = np.linalg.norm(a[0]) 
-        ydim = np.linalg.norm(a[1]) 
-        zdim = np.linalg.norm(a[2]) 
-
-        hx = xdim / basis.real_space_grid_dim[0] 
-        hy = ydim / basis.real_space_grid_dim[1] 
-        hz = zdim / basis.real_space_grid_dim[2] 
-
-        drho_dx_alpha = np.gradient(rho_alpha, axis=0) / hx
-        drho_dy_alpha = np.gradient(rho_alpha, axis=1) / hy
-        drho_dz_alpha = np.gradient(rho_alpha, axis=2) / hz
-
-        drho_dx_beta = np.gradient(rho_beta, axis=0) / hx
-        drho_dy_beta = np.gradient(rho_beta, axis=1) / hy
-        drho_dz_beta = np.gradient(rho_beta, axis=2) / hz
-
-        tmp_aa = drho_dx_alpha * drho_dx_alpha \
-               + drho_dy_alpha * drho_dy_alpha \
-               + drho_dz_alpha * drho_dz_alpha
-
-        tmp_ab = drho_dx_alpha * drho_dx_beta \
-               + drho_dy_alpha * drho_dy_beta \
-               + drho_dz_alpha * drho_dz_beta
-
-        tmp_bb = drho_dx_beta * drho_dx_beta \
-               + drho_dy_beta * drho_dy_beta \
-               + drho_dz_beta * drho_dz_beta
-
-        contracted_gradient = np.array(list(zip(tmp_aa.flatten(), tmp_ab.flatten(), tmp_bb.flatten())))
-
-        inp = {
-            "rho" : combined_rho,
-            "sigma" : contracted_gradient,
-            "lapl" : None,
-            "tau" : None
-        }
-
-        tmp_alpha = np.zeros_like(rho_alpha)
-        tmp_beta = np.zeros_like(rho_beta)
-
-        if libxc_x_functional is not None :
-
-            # compute exchange functional
-            ret_x = libxc_x_functional.compute( inp )
-
-            vrho_x = ret_x['vrho']
-            tmp_alpha += vrho_x[:, 0].reshape(basis.real_space_grid_dim)
-            tmp_beta += vrho_x[:, 1].reshape(basis.real_space_grid_dim)
-
-            if 'vsigma' in ret_x :
-
-                vsigma_x = ret_x['vsigma']
-
-                # unpack vsigma_x
-                vsigma_x_aa = vsigma_x[:, 0].reshape(basis.real_space_grid_dim)
-                vsigma_x_ab = vsigma_x[:, 1].reshape(basis.real_space_grid_dim)
-                vsigma_x_bb = vsigma_x[:, 2].reshape(basis.real_space_grid_dim)
-
-                # additional derivatives involving vsigma_x
-                dvsigma_x_aa_a = np.gradient(vsigma_x_aa * drho_dx_alpha, axis=0) / hx \
-                               + np.gradient(vsigma_x_aa * drho_dy_alpha, axis=1) / hy \
-                               + np.gradient(vsigma_x_aa * drho_dz_alpha, axis=2) / hz
-
-                dvsigma_x_ab_a = np.gradient(vsigma_x_ab * drho_dx_alpha, axis=0) / hx \
-                               + np.gradient(vsigma_x_ab * drho_dy_alpha, axis=1) / hy \
-                               + np.gradient(vsigma_x_ab * drho_dz_alpha, axis=2) / hz
-
-                dvsigma_x_ab_b = np.gradient(vsigma_x_ab * drho_dx_beta, axis=0) / hx \
-                               + np.gradient(vsigma_x_ab * drho_dy_beta, axis=1) / hy \
-                               + np.gradient(vsigma_x_ab * drho_dz_beta, axis=2) / hz
-
-                dvsigma_x_bb_b = np.gradient(vsigma_x_bb * drho_dx_beta, axis=0) / hx \
-                               + np.gradient(vsigma_x_bb * drho_dy_beta, axis=1) / hy \
-                               + np.gradient(vsigma_x_bb * drho_dz_beta, axis=2) / hz
-
-                tmp_alpha -= 2.0 * dvsigma_x_aa_a
-                tmp_alpha -= dvsigma_x_ab_b
-
-                tmp_beta -= 2.0 * dvsigma_x_bb_b
-                tmp_beta -= dvsigma_x_ab_a
-
-        if libxc_c_functional is not None :
-
-            # compute correlaction functional
-            ret_c = libxc_c_functional.compute( inp )
-            vrho_c = ret_c['vrho']
-
-            tmp_alpha += vrho_c[:, 0].reshape(basis.real_space_grid_dim)
-            tmp_beta += vrho_c[:, 1].reshape(basis.real_space_grid_dim)
-
-            if 'vsigma' in ret_c :
-
-                vsigma_c = ret_c['vsigma']
-
-                # unpack vsigma_c
-                vsigma_c_aa = vsigma_c[:, 0].reshape(basis.real_space_grid_dim)
-                vsigma_c_ab = vsigma_c[:, 1].reshape(basis.real_space_grid_dim)
-                vsigma_c_bb = vsigma_c[:, 2].reshape(basis.real_space_grid_dim)
-
-                # additional derivatives involving vsigma_c
-                dvsigma_c_aa_a = np.gradient(vsigma_c_aa * drho_dx_alpha, axis=0) / hx \
-                               + np.gradient(vsigma_c_aa * drho_dy_alpha, axis=1) / hy \
-                               + np.gradient(vsigma_c_aa * drho_dz_alpha, axis=2) / hz
-
-                dvsigma_c_ab_a = np.gradient(vsigma_c_ab * drho_dx_alpha, axis=0) / hx \
-                               + np.gradient(vsigma_c_ab * drho_dy_alpha, axis=1) / hy \
-                               + np.gradient(vsigma_c_ab * drho_dz_alpha, axis=2) / hz
-
-                dvsigma_c_ab_b = np.gradient(vsigma_c_ab * drho_dx_beta, axis=0) / hx \
-                               + np.gradient(vsigma_c_ab * drho_dy_beta, axis=1) / hy \
-                               + np.gradient(vsigma_c_ab * drho_dz_beta, axis=2) / hz
-
-                dvsigma_c_bb_b = np.gradient(vsigma_c_bb * drho_dx_beta, axis=0) / hx \
-                               + np.gradient(vsigma_c_bb * drho_dy_beta, axis=1) / hy \
-                               + np.gradient(vsigma_c_bb * drho_dz_beta, axis=2) / hz
-
-                tmp_alpha -= 2.0 * dvsigma_c_aa_a
-                tmp_alpha -= dvsigma_c_ab_b
-
-                tmp_beta -= 2.0 * dvsigma_c_bb_b
-                tmp_beta -= dvsigma_c_ab_a
-
-
-        # fourier transform v_xc(r)
-        tmp_alpha = np.fft.ifftn(tmp_alpha)
-        tmp_beta = np.fft.ifftn(tmp_beta)
-
-        # unpack v_xc(g) 
-        for myg in range( len(basis.g) ):
-            v_xc_alpha[myg] = tmp_alpha[ get_miller_indices(myg, basis) ]
-            v_xc_beta[myg] = tmp_beta[ get_miller_indices(myg, basis) ]
-
-    return v_xc_alpha, v_xc_beta
-
-def get_xc_energy(xc, basis, rho_alpha, rho_beta, libxc_x_functional, libxc_c_functional): 
-    """
-
-    evaluate the exchange-correlation energy
-
-    :param xc: the exchange-correlation functional name
-    :param basis: plane wave basis information
-    :param rho_alpha: the alpha spin density (real space)
-    :param rho_beta: the beta spin density (real space)
-    :param libxc_x_functional: the exchange functional
-    :param libxc_c_functional: the correlation functional
-
-    """
-
-    xc_energy = 0.0
 
     # libxc wants a list of density elements [alpha[0], beta[0], alpha[1], beta[1], etc.]
     combined_rho = np.zeros((2 * np.prod(basis.real_space_grid_dim[:3])))
@@ -278,41 +177,18 @@ def get_xc_energy(xc, basis, rho_alpha, rho_beta, libxc_x_functional, libxc_c_fu
 
     # contracted gradient: del rho . del rho as [aa[0], ab[0], bb[0], aa[1], etc.]
     contracted_gradient = None
+    grad_alpha = grad_beta = gvec = None
 
-    # TODO: logic should be updated once we support more functionals
-    if libxc_x_functional != 'lda_x' and libxc_c_functional != None :
+    if is_gga(xc):
+        gvec = get_fft_grid_g_vectors(basis)
+        grad_alpha = spectral_gradient(rho_alpha, gvec)
+        grad_beta = spectral_gradient(rho_beta, gvec)
 
-        # box size
-        a = basis.a
-        xdim = np.linalg.norm(a[0]) 
-        ydim = np.linalg.norm(a[1]) 
-        zdim = np.linalg.norm(a[2]) 
-        
-        hx = xdim / basis.real_space_grid_dim[0]
-        hy = ydim / basis.real_space_grid_dim[1]
-        hz = zdim / basis.real_space_grid_dim[2]
+        sigma_aa = np.einsum('xijk,xijk->ijk', grad_alpha, grad_alpha)
+        sigma_ab = np.einsum('xijk,xijk->ijk', grad_alpha, grad_beta)
+        sigma_bb = np.einsum('xijk,xijk->ijk', grad_beta, grad_beta)
 
-        drho_dx_alpha = np.gradient(rho_alpha, axis=0) / hx
-        drho_dy_alpha = np.gradient(rho_alpha, axis=1) / hy
-        drho_dz_alpha = np.gradient(rho_alpha, axis=2) / hz
-
-        drho_dx_beta = np.gradient(rho_beta, axis=0) / hx
-        drho_dy_beta = np.gradient(rho_beta, axis=1) / hy
-        drho_dz_beta = np.gradient(rho_beta, axis=2) / hz
-
-        tmp_aa = drho_dx_alpha * drho_dx_alpha \
-               + drho_dy_alpha * drho_dy_alpha \
-               + drho_dz_alpha * drho_dz_alpha
-
-        tmp_ab = drho_dx_alpha * drho_dx_beta \
-               + drho_dy_alpha * drho_dy_beta \
-               + drho_dz_alpha * drho_dz_beta
-
-        tmp_bb = drho_dx_beta * drho_dx_beta \
-               + drho_dy_beta * drho_dy_beta \
-               + drho_dz_beta * drho_dz_beta
-
-        contracted_gradient = np.array(list(zip(tmp_aa.flatten(), tmp_ab.flatten(), tmp_bb.flatten())))
+        contracted_gradient = np.stack((sigma_aa.ravel(), sigma_ab.ravel(), sigma_bb.ravel()), axis=1).ravel()
 
     inp = {
         "rho" : combined_rho,
@@ -321,27 +197,105 @@ def get_xc_energy(xc, basis, rho_alpha, rho_beta, libxc_x_functional, libxc_c_fu
         "tau" : None
     }
 
-    val = np.zeros_like(rho_alpha.flatten())
+    return inp, grad_alpha, grad_beta, gvec
 
-    # compute exchange functional
-    if libxc_x_functional is not None :
-        ret_x = libxc_x_functional.compute( inp, do_vxc = False )
-        zk_x = ret_x['zk']
-        val += (rho_alpha.flatten() + rho_beta.flatten() ) * zk_x.flatten()
+def get_xc_potential(xc, basis, rho_alpha, rho_beta, libxc_x_functional, libxc_c_functional):
+    """
 
-    # compute correlation functional
-    if libxc_c_functional is not None :
-        ret_c = libxc_c_functional.compute( inp, do_vxc = False )
-        zk_c = ret_c['zk']
-        val += (rho_alpha.flatten() + rho_beta.flatten() ) * zk_c.flatten()
+    evaluate the exchange-correlation potential
 
-    xc_energy = val.sum() * ( basis.omega / ( basis.real_space_grid_dim[0] * basis.real_space_grid_dim[1] * basis.real_space_grid_dim[2] ) )
+    for a GGA, v_a = vrho_a - div( 2 vsigma_aa grad rho_a + vsigma_ab grad rho_b )
+
+    :param xc: the exchange-correlation functional name
+    :param basis: plane wave basis information
+    :param rho_alpha: the alpha spin density (real space)
+    :param rho_beta: the beta spin density (real space)
+    :param libxc_x_functional: the exchange functional
+    :param libxc_c_functional: the correlation functional
+    :return v_xc_alpha: the exchange-correlation potential in reciprocal space (alpha)
+    :return v_xc_beta: the exchange-correlation potential in reciprocal space (beta)
+
+    """
+
+    v_xc_alpha = np.zeros(len(basis.g), dtype = 'complex128')
+    v_xc_beta = np.zeros(len(basis.g), dtype = 'complex128')
+
+    if xc == 'hf' :
+        return v_xc_alpha, v_xc_beta
+
+    inp, grad_alpha, grad_beta, gvec = get_libxc_input(xc, basis, rho_alpha, rho_beta)
+
+    dims = basis.real_space_grid_dim
+    tmp_alpha = np.zeros_like(rho_alpha)
+    tmp_beta = np.zeros_like(rho_beta)
+
+    # accumulate vrho and the vector fields whose divergence enters a GGA potential
+    flux_alpha = np.zeros((3,) + tuple(dims)) if grad_alpha is not None else None
+    flux_beta = np.zeros((3,) + tuple(dims)) if grad_alpha is not None else None
+
+    for functional in (libxc_x_functional, libxc_c_functional):
+
+        if functional is None:
+            continue
+
+        ret = functional.compute( inp )
+
+        vrho = ret['vrho']
+        tmp_alpha += vrho[:, 0].reshape(dims)
+        tmp_beta += vrho[:, 1].reshape(dims)
+
+        if 'vsigma' in ret and grad_alpha is not None:
+
+            vsigma = ret['vsigma']
+            vsigma_aa = vsigma[:, 0].reshape(dims)
+            vsigma_ab = vsigma[:, 1].reshape(dims)
+            vsigma_bb = vsigma[:, 2].reshape(dims)
+
+            flux_alpha += 2.0 * vsigma_aa * grad_alpha + vsigma_ab * grad_beta
+            flux_beta += 2.0 * vsigma_bb * grad_beta + vsigma_ab * grad_alpha
+
+    if flux_alpha is not None:
+        tmp_alpha -= spectral_divergence(flux_alpha, gvec)
+        tmp_beta -= spectral_divergence(flux_beta, gvec)
+
+    # fourier transform v_xc(r) and unpack v_xc(g)
+    v_xc_alpha[:] = np.fft.ifftn(tmp_alpha).ravel()[basis.flat_idx]
+    v_xc_beta[:] = np.fft.ifftn(tmp_beta).ravel()[basis.flat_idx]
+
+    return v_xc_alpha, v_xc_beta
+
+def get_xc_energy(xc, basis, rho_alpha, rho_beta, libxc_x_functional, libxc_c_functional):
+    """
+
+    evaluate the exchange-correlation energy
+
+    :param xc: the exchange-correlation functional name
+    :param basis: plane wave basis information
+    :param rho_alpha: the alpha spin density (real space)
+    :param rho_beta: the beta spin density (real space)
+    :param libxc_x_functional: the exchange functional
+    :param libxc_c_functional: the correlation functional
+
+    """
+
+    inp, _, _, _ = get_libxc_input(xc, basis, rho_alpha, rho_beta)
+
+    rho_total = rho_alpha.flatten() + rho_beta.flatten()
+    val = np.zeros_like(rho_total)
+
+    for functional in (libxc_x_functional, libxc_c_functional):
+        if functional is None:
+            continue
+        ret = functional.compute( inp, do_vxc = False )
+        val += rho_total * ret['zk'].flatten()
+
+    xc_energy = val.sum() * ( basis.omega / np.prod(basis.real_space_grid_dim) )
 
     return xc_energy
 
 def get_nuclear_electronic_potential(cell, basis, valence_charges = None):
 
-    """
+    r"""
     v(r) = \sum_{G}v(G)exp(iG.r)
 
     :param cell: the unit cell
@@ -456,19 +410,19 @@ def fock_on_orbitals(basis, kid, ne, nmo, phi_r, C, T, v_r, xc, occupation_numbe
         tmp_vphi = np.fft.ifftn(tmp_vphi) # reciprocal space, 3d
         tmp_vphi = tmp_vphi.ravel()[basis.flat_idx] # reciprocal space, large flattened basis
 
-        F_c[:,i] = T[kid] * C[kid][:, i] + tmp_vphi[basis.kg_to_g[kid]] # map last term to small flattened basis
+        F_c[:,i] = T[kid] * C[kid][:, i] + tmp_vphi[basis.kg_to_g[kid, :basis.n_plane_waves_per_k[kid]]] # map last term to small flattened basis
 
         # for ace
         tmp_Ki = Ki_r.copy() # real space, 3d
         tmp_Ki = np.fft.ifftn(tmp_Ki) # reciprocal space, 3d
         tmp_Ki = tmp_Ki.ravel()[basis.flat_idx] # reciprocal space, large flattened basis
-        Ki[:,i] = tmp_Ki[basis.kg_to_g[kid]] # reciprocal space, small flattened basis
+        Ki[:,i] = tmp_Ki[basis.kg_to_g[kid, :basis.n_plane_waves_per_k[kid]]] # reciprocal space, small flattened basis
 
         # non-ace exchange
         tmp_exch = Ki_r.copy() # real space, 3d
         tmp_exch = np.fft.ifftn(tmp_exch) # reciprocal space, 3d
         tmp_exch = tmp_exch.ravel()[basis.flat_idx] # reciprocal space, large flattened basis
-        exchange[:,i] = tmp_exch[basis.kg_to_g[kid]] # map last term to small flattened basis
+        exchange[:,i] = tmp_exch[basis.kg_to_g[kid, :basis.n_plane_waves_per_k[kid]]] # map last term to small flattened basis
 
     if not jellium and basis.use_pseudopotential: 
         F_c += nonlocal_pseudopotential_on_orbitals(basis, kid, C[kid])
@@ -531,7 +485,7 @@ def fock_on_orbitals_using_ace(basis, kid, ne, nmo, phi_r, c, T, v_r, xc, Ki, B_
     tmp_vphi = v_r * current_phi  # real space, 3d
     tmp_vphi = np.fft.ifftn(tmp_vphi) # reciprocal space, 3d
     tmp_vphi = tmp_vphi.ravel()[basis.flat_idx] # reciprocal space, large flattened basis
-    tmp_vphi = tmp_vphi[basis.kg_to_g[kid]] # reciprocal space, small flattened basis
+    tmp_vphi = tmp_vphi[basis.kg_to_g[kid, :basis.n_plane_waves_per_k[kid]]] # reciprocal space, small flattened basis
     tmp_vphi = tmp_vphi.reshape(c.shape) # for lobpcg
 
     #F_c = T[kid] * c + tmp # eigsh
@@ -557,7 +511,7 @@ def fock_on_orbitals_using_ace(basis, kid, ne, nmo, phi_r, c, T, v_r, xc, Ki, B_
             tmp_exch = Ki_r # real space, 3d
             tmp_exch = np.fft.ifftn(tmp_exch) # reciprocal space, 3d
             tmp_exch = tmp_exch.ravel()[basis.flat_idx] # reciprocal space, large flattened basis
-            tmp_exch = tmp_exch[basis.kg_to_g[kid]] # reciprocal space, small flattened basis
+            tmp_exch = tmp_exch[basis.kg_to_g[kid, :basis.n_plane_waves_per_k[kid]]] # reciprocal space, small flattened basis
             tmp_exch = tmp_exch.reshape(c.shape) # for lobpcg
             F_c += tmp_exch
 
@@ -576,6 +530,10 @@ def build_B_ace(ne, nmo, C, Ki, exchange):
 
     :return B_ace: the B matrix for ACE
     """
+
+    # nothing to do for an empty set of orbitals (e.g., nbeta = 0)
+    if nmo == 0:
+        return np.zeros((0, 0), dtype='complex128')
 
     # for ace < phi_i | Kj>^{-1}
     tmp = -C[:, :nmo].conj().T @ Ki
@@ -669,13 +627,33 @@ def fermi_dirac(ne, eps, mu, kBT = None):
 
     :return fermi-diract distribution
     """
-    if kBT == None:
+    if kBT is None:
         ret = np.zeros_like(eps).real
         ret[:ne] = 1.0
         return ret
 
     x = (eps - mu) / kBT
     return 1.0 / (np.exp(x) + 1.0)
+
+def smearing_entropy_term(occupation_numbers, kBT = None):
+    """
+    electronic entropy contribution to the Mermin free energy for fermi-dirac smearing
+
+        -TS = kBT sum_i [ f_i ln f_i + (1 - f_i) ln (1 - f_i) ]
+
+    (sum over spin orbitals of one spin; each f_i is in [0, 1])
+
+    :param occupation_numbers: a list of occupation numbers
+    :param kBT: boltzman factor times temperature
+    :return: -TS
+    """
+    if kBT is None:
+        return 0.0
+    f = np.clip(np.asarray(occupation_numbers, dtype='float64'), 0.0, 1.0)
+    s = np.zeros_like(f)
+    mask = (f > 0.0) & (f < 1.0)
+    s[mask] = f[mask] * np.log(f[mask]) + (1.0 - f[mask]) * np.log(1.0 - f[mask])
+    return kBT * np.sum(s)
 
 def find_chemical_potential(ne, eps, kBT = None, tol=1e-10, maxit = 200):
     """
@@ -691,8 +669,12 @@ def find_chemical_potential(ne, eps, kBT = None, tol=1e-10, maxit = 200):
 
     """
 
-    if kBT == None:
+    if kBT is None:
         return kBT
+
+    # no orbitals of this spin (e.g., nbeta = 0)
+    if len(eps) == 0:
+        return 0.0
 
     # bracket mu between min and max eigenvalue
     mu_lo = np.min(eps) - 10.0 * kBT
@@ -708,7 +690,7 @@ def find_chemical_potential(ne, eps, kBT = None, tol=1e-10, maxit = 200):
             mu_lo = mu_mid
         if abs(mu_hi - mu_lo) < tol:
             break
-    if it == maxit:
+    else:
         raise Exception('bisection search for the chemical potential failed.')
 
     return mu_mid
@@ -760,7 +742,7 @@ def uks(cell, basis,
         raise Exception("exact exchange only works for the gamma point for now")
 
     if xc != 'lda' and xc != 'pbe' and xc != 'hf' :
-        raise Exception("uks only supports xc = 'lda' and 'hf' for now")
+        raise Exception("uks only supports xc = 'lda', 'pbe', and 'hf' for now")
 
     libxc_x_functional = None
     libxc_c_functional = None
@@ -875,6 +857,9 @@ def uks(cell, basis,
     occ_num_alpha[nalpha:] = 0.0
     occ_num_beta[nbeta:] = 0.0
 
+    # k-point weight (uniform grid, no symmetry reduction)
+    kweight = 1.0 / len(basis.kpts)
+
     # kinetic energy
     T = []
     for kid in range ( len(basis.kpts) ):
@@ -942,13 +927,23 @@ def uks(cell, basis,
                 print("    %20s %20s %20s %20s" % ('energy', 'kinetic', 'exchange', 'madelung'))
                 print("    %20.12lf %20.12lf %20.12lf %20.12f" %  (energy.real, one_electron_energy.real, xc_energy.real, -0.5 * (nalpha + nbeta) * madelung))
                 print()
-                exit()
-            print("%5i\t%6.2f\t%20.12e\t%20.12e\t%20.12e\t%20.12e\t%20.12e" %  (nalpha + nbeta, rs, basis.omega, energy.real, one_electron_energy.real, xc_energy.real, -0.5 * (nalpha + nbeta) * madelung))
+            else:
+                # compact one-line summary (useful for scans over rs / ne)
+                print("%5i\t%6.2f\t%20.12e\t%20.12e\t%20.12e\t%20.12e\t%20.12e" %  (nalpha + nbeta, rs, basis.omega, energy.real, one_electron_energy.real, xc_energy.real, -0.5 * (nalpha + nbeta) * madelung))
             return energy.real, Calpha, Cbeta
 
-    # initialize phi_alpha and phi_beta arrays ... won't work for kpts > 0
-    rho_alpha, phi_alpha = get_density(basis, Calpha[0], nalpha, nmo_alpha, kid, occ_num_alpha)
-    rho_beta, phi_beta = get_density(basis, Cbeta[0], nbeta, nmo_beta, kid, occ_num_beta)
+    # initialize real-space orbitals (one list per k-point) and the density
+    rho_alpha = np.zeros(basis.real_space_grid_dim, dtype = 'float64')
+    rho_beta = np.zeros(basis.real_space_grid_dim, dtype = 'float64')
+    phi_alpha = []
+    phi_beta = []
+    for kid in range ( len(basis.kpts) ):
+        my_rho_alpha, my_phi_alpha = get_density(basis, Calpha[kid], nalpha, nmo_alpha, kid, occ_num_alpha)
+        my_rho_beta, my_phi_beta = get_density(basis, Cbeta[kid], nbeta, nmo_beta, kid, occ_num_beta)
+        rho_alpha += my_rho_alpha
+        rho_beta += my_rho_beta
+        phi_alpha.append(my_phi_alpha)
+        phi_beta.append(my_phi_beta)
 
     rho_alpha_old = rho_alpha.copy()
     rho_beta_old = rho_beta.copy()
@@ -976,6 +971,9 @@ def uks(cell, basis,
     # begin UKS iterations
     xc_energy = 0.0
     scf_iter = 0 # initialize variable incase maxiter = 0
+    converged = False
+    entropy_energy = 0.0
+    new_total_energy = 0.0
     one_electron_energy = 0.0
     coulomb_energy = 0.0
 
@@ -997,8 +995,8 @@ def uks(cell, basis,
         error_vector = np.zeros(0)
         for kid in range( len(basis.kpts) ):
 
-            Fa_c, Ki_alpha[kid], exchange_alpha = fock_on_orbitals(basis, kid, nalpha, nmo_alpha, phi_alpha, Calpha, T, v_alpha_r, xc, occ_num_alpha, jellium)
-            Fb_c, Ki_beta[kid], exchange_beta = fock_on_orbitals(basis, kid, nbeta, nmo_beta, phi_beta, Cbeta, T, v_beta_r, xc, occ_num_beta, jellium)
+            Fa_c, Ki_alpha[kid], exchange_alpha = fock_on_orbitals(basis, kid, nalpha, nmo_alpha, phi_alpha[kid], Calpha, T, v_alpha_r, xc, occ_num_alpha, jellium)
+            Fb_c, Ki_beta[kid], exchange_beta = fock_on_orbitals(basis, kid, nbeta, nmo_beta, phi_beta[kid], Cbeta, T, v_beta_r, xc, occ_num_beta, jellium)
 
             if xc == 'hf':
 
@@ -1043,17 +1041,18 @@ def uks(cell, basis,
         for kid in range ( len(basis.kpts) ):
 
             def lobpcg_alpha(c):
-                return fock_on_orbitals_using_ace(basis, kid, nalpha, nmo_alpha, phi_alpha, c, T, v_alpha_r, xc, Ki_alpha[kid], B_alpha_ace[kid], ace_exchange, occ_num_alpha, jellium)
+                return fock_on_orbitals_using_ace(basis, kid, nalpha, nmo_alpha, phi_alpha[kid], c, T, v_alpha_r, xc, Ki_alpha[kid], B_alpha_ace[kid], ace_exchange, occ_num_alpha, jellium)
 
             def lobpcg_beta(c):
-                return fock_on_orbitals_using_ace(basis, kid, nbeta, nmo_beta, phi_beta, c, T, v_beta_r, xc, Ki_beta[kid], B_beta_ace[kid], ace_exchange, occ_num_beta, jellium)
+                return fock_on_orbitals_using_ace(basis, kid, nbeta, nmo_beta, phi_beta[kid], c, T, v_beta_r, xc, Ki_beta[kid], B_beta_ace[kid], ace_exchange, occ_num_beta, jellium)
 
             Fa_C = LinearOperator((basis.n_plane_waves_per_k[kid], basis.n_plane_waves_per_k[kid]), matvec=lobpcg_alpha, dtype='complex128')
             Fb_C = LinearOperator((basis.n_plane_waves_per_k[kid], basis.n_plane_waves_per_k[kid]), matvec=lobpcg_beta, dtype='complex128')
 
             epsilon_alpha[kid], Calpha[kid] = scipy.sparse.linalg.lobpcg(Fa_C, Calpha[kid], largest=False, maxiter=200, tol=d_convergence*1e-1)
             if not jellium:
-                epsilon_beta[kid], Cbeta[kid] = scipy.sparse.linalg.lobpcg(Fb_C, Cbeta[kid], largest=False, maxiter=200, tol=d_convergence*1e-1)
+                if nmo_beta > 0:
+                    epsilon_beta[kid], Cbeta[kid] = scipy.sparse.linalg.lobpcg(Fb_C, Cbeta[kid], largest=False, maxiter=200, tol=d_convergence*1e-1)
             else:
                 Cbeta[kid] = Calpha[kid].copy()
                 epsilon_beta[kid] = epsilon_alpha[kid].copy()
@@ -1088,26 +1087,28 @@ def uks(cell, basis,
             if jellium:
                 Cbeta[kid] = Calpha[kid].copy()
 
-            # update density
-            my_rho_alpha, phi_alpha = get_density(basis, Calpha[kid], nalpha, nmo_alpha, kid, occ_num_alpha)
-            my_rho_beta, phi_beta = get_density(basis, Cbeta[kid], nbeta, nmo_beta, kid, occ_num_beta)
+            # update density (get_density already includes the 1/Nk weight)
+            my_rho_alpha, phi_alpha[kid] = get_density(basis, Calpha[kid], nalpha, nmo_alpha, kid, occ_num_alpha)
+            my_rho_beta, phi_beta[kid] = get_density(basis, Cbeta[kid], nbeta, nmo_beta, kid, occ_num_beta)
 
             # density should be non-negative ...
             rho_alpha += my_rho_alpha.clip(min = 0).real
             rho_beta += my_rho_beta.clip(min = 0).real
 
             # kinetic energy part of the one-electron energy
-            one_electron_energy += np.sum(np.einsum('pi,p->i', np.abs(Calpha[kid][:,:nmo_alpha])**2 * occ_num_alpha, T[kid]))
-            one_electron_energy += np.sum(np.einsum('pi,p->i', np.abs(Cbeta[kid][:,:nmo_beta])**2 * occ_num_beta, T[kid]))
+            one_electron_energy += kweight * np.sum(np.einsum('pi,p->i', np.abs(Calpha[kid][:,:nmo_alpha])**2 * occ_num_alpha, T[kid]))
+            one_electron_energy += kweight * np.sum(np.einsum('pi,p->i', np.abs(Cbeta[kid][:,:nmo_beta])**2 * occ_num_beta, T[kid]))
 
-            # nonlocal pseudopotential part of the energy
+            # nonlocal pseudopotential part of the energy (occupation- and k-point-weighted)
             if not jellium and basis.use_pseudopotential:
 
-                Vnl_c = nonlocal_pseudopotential_on_orbitals(basis, kid, Calpha[kid][:, :nmo_alpha])
-                one_electron_energy += np.dot(Calpha[kid][:, :nmo_alpha].conj().flatten(), Vnl_c.flatten())
+                if nmo_alpha > 0:
+                    Vnl_c = nonlocal_pseudopotential_on_orbitals(basis, kid, Calpha[kid][:, :nmo_alpha])
+                    one_electron_energy += kweight * np.einsum('pi,pi,i->', Calpha[kid][:, :nmo_alpha].conj(), Vnl_c, occ_num_alpha)
 
-                Vnl_c = nonlocal_pseudopotential_on_orbitals(basis, kid, Calpha[kid][:, :nmo_alpha])
-                one_electron_energy += np.dot(Cbeta[kid][:, :nmo_beta].conj().flatten(), Vnl_c.flatten())
+                if nmo_beta > 0:
+                    Vnl_c = nonlocal_pseudopotential_on_orbitals(basis, kid, Cbeta[kid][:, :nmo_beta])
+                    one_electron_energy += kweight * np.einsum('pi,pi,i->', Cbeta[kid][:, :nmo_beta].conj(), Vnl_c, occ_num_beta)
 
         # nuclear potential / local pseudopotential part of the one-electron energy
         if not jellium:
@@ -1133,17 +1134,20 @@ def uks(cell, basis,
 
         else :
             # exact exchange energy
-            xc_energy = get_exact_exchange_energy(basis, phi_alpha, nmo_alpha, Calpha, occ_num_alpha)
+            xc_energy = get_exact_exchange_energy(basis, phi_alpha[0], nmo_alpha, Calpha, occ_num_alpha)
             if nbeta > 0:
-                my_xc_energy = get_exact_exchange_energy(basis, phi_beta, nmo_beta, Cbeta, occ_num_beta)
+                my_xc_energy = get_exact_exchange_energy(basis, phi_beta[0], nmo_beta, Cbeta, occ_num_beta)
                 xc_energy += my_xc_energy
 
             # jellium
             if not jellium:
                 xc_energy -= 0.5 * (nalpha + nbeta) * madelung
 
-        # total energy
-        new_total_energy = np.real(one_electron_energy) + np.real(coulomb_energy) + np.real(xc_energy) + enuc
+        # electronic entropy (-TS) for fermi-dirac smearing (gamma point only)
+        entropy_energy = smearing_entropy_term(occ_num_alpha, kBT) + smearing_entropy_term(occ_num_beta, kBT)
+
+        # total (free) energy
+        new_total_energy = np.real(one_electron_energy) + np.real(coulomb_energy) + np.real(xc_energy) + enuc + entropy_energy
         if jellium:
             new_total_energy -= 0.5 * (nalpha + nbeta) * madelung
 
@@ -1164,9 +1168,10 @@ def uks(cell, basis,
                 print("    %5i %20.12lf %20.12lf %20.12lf %10.6lf" %  ( scf_iter, new_total_energy, energy_diff, conv, charge))
 
         if conv < d_convergence and energy_diff < e_convergence:
+            converged = True
             break
 
-    if scf_iter == maxiter - 1:
+    if not converged:
         if print_level > 0:
             print('')
             print('    UKS iterations did not converge.')
@@ -1184,17 +1189,18 @@ def uks(cell, basis,
         print('    one-electron energy:      %20.12lf' % ( np.real(one_electron_energy) ) )
         print('    coulomb energy:           %20.12lf' % ( np.real(coulomb_energy) ) )
         print('    xc energy:                %20.12lf' % ( np.real(xc_energy) ) )
+        if kBT is not None:
+            print('    -TS (smearing entropy):   %20.12lf' % ( entropy_energy ) )
     if jellium:
         if print_level > 0:
             print('    Madelung:                 %20.12lf' % ( -0.5 * (nalpha + nbeta) * madelung) )
     if print_level > 0:
         print('')
-    if jellium:
-        if print_level > 0:
-            print('    total energy:             %20.12lf' % ( np.real(one_electron_energy) + np.real(coulomb_energy) + np.real(xc_energy) + enuc -0.5 * (nalpha + nbeta) * madelung ) )
-    else :
-        if print_level > 0:
-            print('    total energy:             %20.12lf' % ( np.real(one_electron_energy) + np.real(coulomb_energy) + np.real(xc_energy) + enuc ) )
+    if print_level > 0:
+        if kBT is not None:
+            print('    total free energy:        %20.12lf' % ( new_total_energy ) )
+        else:
+            print('    total energy:             %20.12lf' % ( new_total_energy ) )
     if print_level > 0:
         print('')
 

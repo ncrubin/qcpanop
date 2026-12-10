@@ -183,6 +183,7 @@ class plane_wave_basis():
         self.a = a
 
         h = cell.reciprocal_vectors()
+        self.b = np.asarray(h)
 
         self.nl_pp_use_legendre = nl_pp_use_legendre
         self.approximate_nl_pp = approximate_nl_pp
@@ -242,7 +243,7 @@ class plane_wave_basis():
         # precompute linear grid indices for each k-point
         self.grid_idx_k = []
         for kid in range ( len(self.kpts) ):
-            ijk = np.array([get_miller_indices(ik, self) for ik in self.kg_to_g[kid]])
+            ijk = np.array([get_miller_indices(ik, self) for ik in self.kg_to_g[kid, :self.n_plane_waves_per_k[kid]]])
             coords = tuple(ijk.T)
             self.grid_idx_k.append(np.ravel_multi_index(coords, self.real_space_grid_dim))
 

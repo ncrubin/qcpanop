@@ -5,10 +5,20 @@ GTH pseudopotentials
 """
 
 import scipy
+import scipy.special
 import numpy as np
 
 from pyscf.pbc import gto as pbcgto
-import pyscf.pbc.tools.pyscf_ase as pyscf_ase
+
+def _sph_harm(l, m, theta, phi):
+    """
+    complex spherical harmonic Y_lm(theta, phi), with theta the polar angle and phi the
+    azimuthal angle. uses scipy.special.sph_harm_y (scipy >= 1.15) when available and
+    falls back to the older scipy.special.sph_harm, which was removed in scipy 1.17.
+    """
+    if hasattr(scipy.special, 'sph_harm_y'):
+        return scipy.special.sph_harm_y(l, m, theta, phi)
+    return scipy.special.sph_harm(m, l, phi, theta)
 
 # GTH pseudopotential parameters
 class gth_pseudopotential_parameters():
@@ -206,7 +216,7 @@ def get_spherical_harmonics_and_projectors_gth(gv, gth_params):
 
         for l in range(lmax):
             for m in range(-l,l+1):
-                spherical_harmonics_lm[l, m+l, :] = scipy.special.sph_harm(m, l, phigv, thetagv)
+                spherical_harmonics_lm[l, m+l, :] = _sph_harm(l, m, thetagv, phigv)
             for i in range(imax):
                 projector_li[center, l, i, :] = pbcgto.pseudo.pp.projG_li(rgv, l, i, gth_params[center].rl[l])
 
