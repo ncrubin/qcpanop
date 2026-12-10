@@ -190,12 +190,10 @@ def get_libxc_input(xc, basis, rho_alpha, rho_beta):
 
         contracted_gradient = np.stack((sigma_aa.ravel(), sigma_ab.ravel(), sigma_bb.ravel()), axis=1).ravel()
 
-    inp = {
-        "rho" : combined_rho,
-        "sigma" : contracted_gradient,
-        "lapl" : None,
-        "tau" : None
-    }
+    # only pass the quantities we have (newer pylibxc rejects entries set to None)
+    inp = { "rho" : combined_rho }
+    if contracted_gradient is not None:
+        inp["sigma"] = contracted_gradient
 
     return inp, grad_alpha, grad_beta, gvec
 
@@ -451,6 +449,10 @@ def fock_on_orbitals_using_ace(basis, kid, ne, nmo, phi_r, c, T, v_r, xc, Ki, B_
     :return F @ c: action of fock operator on the orbitals in reciprococal space
     """
 
+    # LinearOperator may hand us a 1D vector (newer scipy) or an (npw, 1) column
+    input_shape = c.shape
+    c = c.reshape(c.shape[0], -1)
+
     # orbital in real space
     current_phi = np.zeros([np.prod(basis.real_space_grid_dim), c.shape[1]], dtype=np.complex128) # lobpcg
     current_phi[basis.grid_idx_k[kid]] = c
@@ -515,7 +517,7 @@ def fock_on_orbitals_using_ace(basis, kid, ne, nmo, phi_r, c, T, v_r, xc, Ki, B_
             tmp_exch = tmp_exch.reshape(c.shape) # for lobpcg
             F_c += tmp_exch
 
-    return F_c
+    return F_c.reshape(input_shape)
 
 def build_B_ace(ne, nmo, C, Ki, exchange):
     """

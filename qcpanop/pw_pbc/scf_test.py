@@ -198,7 +198,7 @@ def test_format_density_for_libxc():
 
     inp, _, _, _ = scf.get_libxc_input('lda', basis, rho_alpha, rho_beta)
     assert np.allclose(inp['rho'], combined_rho)
-    assert inp['sigma'] is None
+    assert 'sigma' not in inp
 
     # going back from vrho: column 0 is alpha, column 1 is beta
     vrho = rng.standard_normal((np.prod(dims), 2))
